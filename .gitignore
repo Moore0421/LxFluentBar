@@ -1,0 +1,10 @@
+# 编译产物
+dist/
+
+# Visual Studio / 临时文件
+.vs/
+*.user
+*.suo
+
+# 日志
+log.txt
