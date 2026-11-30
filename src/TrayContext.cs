@@ -26,6 +26,12 @@ namespace LxFluentBar
         private volatile int lastSseTick;
         private string lastError;
 
+        // 状态合帧：洛雪可能每秒推送多次进度事件，这里只保留最新快照，
+        // 并保证 UI 线程上最多只有一个待执行的投递，避免消息队列积压。
+        private readonly object publishSync = new object();
+        private PlayerStatus pendingStatus;
+        private bool publishQueued;
+
         public TrayContext()
         {
             settings = AppSettings.Load();
@@ -317,12 +323,36 @@ namespace LxFluentBar
 
         private void Publish(PlayerStatus snapshot)
         {
+            lock (publishSync)
+            {
+                pendingStatus = snapshot;
+                if (publishQueued) return; // 已有一次投递在排队，最新的快照会覆盖旧的
+                publishQueued = true;
+            }
+
             try
             {
-                form.BeginInvoke((Action)delegate { form.ApplyStatus(snapshot); });
-                widget.BeginInvoke((Action)delegate { widget.ApplyStatus(snapshot); });
+                form.BeginInvoke((Action)FlushStatus);
             }
-            catch { }
+            catch
+            {
+                lock (publishSync) { publishQueued = false; }
+            }
+        }
+
+        /// <summary>UI 线程消费：只应用最后一次状态，高频事件不会堆积成消息洪水。</summary>
+        private void FlushStatus()
+        {
+            PlayerStatus snapshot;
+            lock (publishSync)
+            {
+                snapshot = pendingStatus;
+                pendingStatus = null;
+                publishQueued = false;
+            }
+
+            if (!form.IsDisposed) form.ApplyStatus(snapshot);
+            if (!widget.IsDisposed) widget.ApplyStatus(snapshot);
         }
 
         private void ExitApp()

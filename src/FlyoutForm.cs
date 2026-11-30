@@ -2,6 +2,7 @@
 using System.Collections.Generic;
 using System.Drawing;
 using System.Drawing.Drawing2D;
+using System.Drawing.Imaging;
 using System.Drawing.Text;
 using System.Globalization;
 using System.Runtime.InteropServices;
@@ -39,6 +40,8 @@ namespace LxFluentBar
         private bool playing;
 
         private Image art;
+        private Image artThumb;   // 按当前显示尺寸缓存的缩略图，避免每帧缩放大图
+        private int artThumbSize;
         private string artUrl = "";
         private string artPending = "";
 
@@ -316,6 +319,17 @@ namespace LxFluentBar
                 return;
             }
 
+            bool wasOnline = online;
+            bool wasPlaying = playing;
+            string oldName = status.Name;
+            string oldSinger = status.Singer;
+            string oldLyricLine = status.LyricLine;
+            bool oldCollect = status.Collect;
+            double oldVolume = status.Volume;
+            bool oldMute = status.Mute;
+            double oldProgress = status.Progress;
+            double oldDuration = status.Duration;
+
             online = true;
             playing = string.Equals(st.Status, "playing", StringComparison.OrdinalIgnoreCase);
             status = st;
@@ -355,7 +369,26 @@ namespace LxFluentBar
                 unchecked(Environment.TickCount - lyricRetryAt) >= 0)
                 RequestLyrics(key);
 
-            Invalidate();
+            // 只有上线 / 播放状态 / 歌曲变化才整窗重绘；
+            // 其余（进度、音量、收藏、歌词行）只刷新对应区域，避免高频事件拖垮老机器
+            if (!wasOnline ||
+                wasPlaying != playing ||
+                !string.Equals(oldName, st.Name, StringComparison.Ordinal) ||
+                !string.Equals(oldSinger, st.Singer, StringComparison.Ordinal))
+            {
+                Invalidate();
+            }
+            else
+            {
+                if (oldCollect != st.Collect) Invalidate(heartRect);
+                if (oldMute != st.Mute || Math.Abs(oldVolume - st.Volume) > 0.01)
+                    Invalidate(volHitRect);
+                if (Math.Abs(oldDuration - st.Duration) > 0.01 ||
+                    Math.Abs(oldProgress - st.Progress) > 0.01)
+                    Invalidate(new Rectangle(trackRect.X - 6, trackRect.Y - 11, trackRect.Width + 12, 36));
+                if (!string.Equals(oldLyricLine, st.LyricLine, StringComparison.Ordinal))
+                    Invalidate(lyricPanelRect);
+            }
         }
 
         /// <summary>悬浮窗是否跟随音乐条位置（拖动模式或用户开启「跟随」开关时）。</summary>
@@ -488,6 +521,8 @@ namespace LxFluentBar
         private void OnUiTick()
         {
             tickCount++;
+            if (!Visible) return;
+
             if (tickCount % 10 == 0)
             {
                 UpdateFullscreen();
@@ -699,12 +734,27 @@ namespace LxFluentBar
                 Image img = art;
                 if (img != null)
                 {
-                    float scale = Math.Max(artRect.Width / (float)img.Width, artRect.Height / (float)img.Height);
-                    float w = img.Width * scale;
-                    float h = img.Height * scale;
-                    float x = artRect.X + (artRect.Width - w) / 2f;
-                    float y = artRect.Y + (artRect.Height - h) / 2f;
-                    g.DrawImage(img, x, y, w, h);
+                    // 缩略图按显示尺寸缓存，绘制时 1:1 贴图，避免每帧把原始大图做双三次缩放
+                    if (artThumb == null || artThumbSize != artRect.Width)
+                    {
+                        if (artThumb != null) artThumb.Dispose();
+                        artThumb = BuildThumb(img, artRect.Width, artRect.Height);
+                        artThumbSize = artRect.Width;
+                    }
+
+                    if (artThumb != null)
+                    {
+                        g.DrawImage(artThumb, artRect);
+                    }
+                    else
+                    {
+                        float scale = Math.Max(artRect.Width / (float)img.Width, artRect.Height / (float)img.Height);
+                        float w = img.Width * scale;
+                        float h = img.Height * scale;
+                        float x = artRect.X + (artRect.Width - w) / 2f;
+                        float y = artRect.Y + (artRect.Height - h) / 2f;
+                        g.DrawImage(img, x, y, w, h);
+                    }
                 }
                 else
                 {
@@ -729,6 +779,35 @@ namespace LxFluentBar
                 {
                     g.DrawPath(pen, clip);
                 }
+            }
+        }
+
+        /// <summary>按显示尺寸生成居中裁切的封面缩略图（只做一次，绘制时 1:1 贴图）。</summary>
+        private static Bitmap BuildThumb(Image src, int w, int h)
+        {
+            if (src == null || w <= 0 || h <= 0) return null;
+
+            try
+            {
+                Bitmap bmp = new Bitmap(w, h, PixelFormat.Format32bppPArgb);
+                using (Graphics g = Graphics.FromImage(bmp))
+                {
+                    g.InterpolationMode = InterpolationMode.HighQualityBicubic;
+                    g.PixelOffsetMode = PixelOffsetMode.HighQuality;
+                    g.CompositingQuality = CompositingQuality.HighQuality;
+
+                    float scale = Math.Max(w / (float)src.Width, h / (float)src.Height);
+                    float sw = w / scale;
+                    float sh = h / scale;
+                    float sx = (src.Width - sw) / 2f;
+                    float sy = (src.Height - sh) / 2f;
+                    g.DrawImage(src, new Rectangle(0, 0, w, h), sx, sy, sw, sh, GraphicsUnit.Pixel);
+                }
+                return bmp;
+            }
+            catch
+            {
+                return null;
             }
         }
 
@@ -1774,6 +1853,12 @@ namespace LxFluentBar
             Image old = art;
             art = img;
             artUrl = url;
+            if (artThumb != null)
+            {
+                artThumb.Dispose();
+                artThumb = null;
+            }
+            artThumbSize = 0;
             if (old != null)
             {
                 old.Dispose();
@@ -1825,6 +1910,11 @@ namespace LxFluentBar
                 {
                     art.Dispose();
                     art = null;
+                }
+                if (artThumb != null)
+                {
+                    artThumb.Dispose();
+                    artThumb = null;
                 }
                 if (ContextMenuStrip != null)
                 {

@@ -34,6 +34,8 @@ namespace LxFluentBar
         private bool playing;
 
         private Image art;
+        private Image artThumb;   // 按当前显示尺寸缓存的缩略图，避免每帧缩放大图
+        private int artThumbSize;
         private string artUrl = "";
         private string artPending = "";
 
@@ -65,6 +67,8 @@ namespace LxFluentBar
         private int fontDelta;
         private readonly float[] barLevels = new float[AudioSpectrum.BandCount];
         private int ticks;
+        private bool renderDirty;
+        private int lastRenderTick;
 
         private Bitmap surface;
         private Rectangle artRect;
@@ -113,7 +117,7 @@ namespace LxFluentBar
             spectrum.Start();
 
             timer = new System.Windows.Forms.Timer();
-            timer.Interval = 60;
+            timer.Interval = 33; // 最高 30fps，老旧 CPU 上不再每 60ms 全量合成一帧
             timer.Tick += delegate { OnTick(); };
             timer.Start();
 
@@ -182,7 +186,7 @@ namespace LxFluentBar
                     status = new PlayerStatus();
                     RequestArt("");
                     ClearLyrics();
-                    Render();
+                    RequestRender();
                 }
                 return;
             }
@@ -211,7 +215,7 @@ namespace LxFluentBar
                 unchecked(Environment.TickCount - lyricRetryAt) >= 0)
                 RequestLyrics(lyricNewKey);
 
-            Render();
+            RequestRender();
         }
 
         /// <summary>应用用户配置：宽度、缩放与各元素开关。</summary>
@@ -360,14 +364,27 @@ namespace LxFluentBar
         private void OnTick()
         {
             ticks++;
-            if (ticks % 10 == 0) UpdateFullscreen();
-            if (ticks % 40 == 0) RefreshTheme();
-            if (ticks % 25 == 0)
+            if (!Visible) return;
+
+            if (ticks % 15 == 0) UpdateFullscreen();   // 约 0.5s
+            if (ticks % 60 == 0) RefreshTheme();       // 约 2s
+            if (ticks % 45 == 0)                       // 约 1.5s
             {
                 SyncToTaskbar();
                 RaiseAboveTaskbar();
             }
-            if (online && playing) Render();
+
+            // 数据或交互产生变化时补一帧；播放中严格限制在 30fps
+            if (renderDirty)
+            {
+                Render();
+                return;
+            }
+            if (online && playing &&
+                unchecked(Environment.TickCount - lastRenderTick) >= 33)
+            {
+                Render();
+            }
         }
 
         private double CurrentProgress()
@@ -390,9 +407,26 @@ namespace LxFluentBar
 
         // ---------------- 绘制 ----------------
 
+        /// <summary>请求重绘：由 33ms 定时器合并到下一帧，避免每个状态事件都同步全量合成。</summary>
+        private void RequestRender()
+        {
+            renderDirty = true;
+        }
+
+        protected override void OnVisibleChanged(EventArgs e)
+        {
+            base.OnVisibleChanged(e);
+            if (!Visible) return;
+            RefreshTheme(); // 隐藏期间主题可能变化，显示时先对齐
+            Render();
+        }
+
         private void Render()
         {
             if (!IsHandleCreated) return;
+
+            renderDirty = false;
+            lastRenderTick = Environment.TickCount;
 
             int w = ClientSize.Width;
             int h = ClientSize.Height;
@@ -528,10 +562,25 @@ namespace LxFluentBar
                 Image img = art;
                 if (img != null)
                 {
-                    float scale = Math.Max(artRect.Width / (float)img.Width, artRect.Height / (float)img.Height);
-                    float dw = img.Width * scale;
-                    float dh = img.Height * scale;
-                    g.DrawImage(img, artRect.X + (artRect.Width - dw) / 2f, artRect.Y + (artRect.Height - dh) / 2f, dw, dh);
+                    // 缩略图按显示尺寸缓存，绘制时 1:1 贴图，避免每帧把原始大图做双三次缩放
+                    if (artThumb == null || artThumbSize != artRect.Width)
+                    {
+                        if (artThumb != null) artThumb.Dispose();
+                        artThumb = BuildThumb(img, artRect.Width, artRect.Height);
+                        artThumbSize = artRect.Width;
+                    }
+
+                    if (artThumb != null)
+                    {
+                        g.DrawImage(artThumb, artRect);
+                    }
+                    else
+                    {
+                        float scale = Math.Max(artRect.Width / (float)img.Width, artRect.Height / (float)img.Height);
+                        float dw = img.Width * scale;
+                        float dh = img.Height * scale;
+                        g.DrawImage(img, artRect.X + (artRect.Width - dw) / 2f, artRect.Y + (artRect.Height - dh) / 2f, dw, dh);
+                    }
                 }
                 else
                 {
@@ -555,6 +604,35 @@ namespace LxFluentBar
                 {
                     g.DrawPath(pen, clip);
                 }
+            }
+        }
+
+        /// <summary>按显示尺寸生成居中裁切的封面缩略图（只做一次，绘制时 1:1 贴图）。</summary>
+        private static Bitmap BuildThumb(Image src, int w, int h)
+        {
+            if (src == null || w <= 0 || h <= 0) return null;
+
+            try
+            {
+                Bitmap bmp = new Bitmap(w, h, PixelFormat.Format32bppPArgb);
+                using (Graphics g = Graphics.FromImage(bmp))
+                {
+                    g.InterpolationMode = InterpolationMode.HighQualityBicubic;
+                    g.PixelOffsetMode = PixelOffsetMode.HighQuality;
+                    g.CompositingQuality = CompositingQuality.HighQuality;
+
+                    float scale = Math.Max(w / (float)src.Width, h / (float)src.Height);
+                    float sw = w / scale;
+                    float sh = h / scale;
+                    float sx = (src.Width - sw) / 2f;
+                    float sy = (src.Height - sh) / 2f;
+                    g.DrawImage(src, new Rectangle(0, 0, w, h), sx, sy, sw, sh, GraphicsUnit.Pixel);
+                }
+                return bmp;
+            }
+            catch
+            {
+                return null;
             }
         }
 
@@ -1087,6 +1165,12 @@ namespace LxFluentBar
             Image old = art;
             art = img;
             artUrl = url;
+            if (artThumb != null)
+            {
+                artThumb.Dispose();
+                artThumb = null;
+            }
+            artThumbSize = 0;
             if (old != null) old.Dispose();
             Render();
         }
@@ -1107,7 +1191,7 @@ namespace LxFluentBar
             if (string.IsNullOrEmpty(key) || key == "\u0001")
             {
                 ClearLyrics();
-                Render();
+                RequestRender();
                 return;
             }
 
@@ -1117,7 +1201,7 @@ namespace LxFluentBar
                 lyricAttempt = 0;
                 lyricDoc = null;
                 lastLyricIndex = -2;
-                Render();
+                RequestRender();
             }
 
             lyricAttempt++;
@@ -1194,6 +1278,11 @@ namespace LxFluentBar
                 {
                     art.Dispose();
                     art = null;
+                }
+                if (artThumb != null)
+                {
+                    artThumb.Dispose();
+                    artThumb = null;
                 }
             }
             base.Dispose(disposing);
